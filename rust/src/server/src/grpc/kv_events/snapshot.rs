@@ -164,11 +164,13 @@ impl Blocks {
         self.next = sequenced.sequence_number + 1;
     }
 
-    /// The responses of a snapshot of the blocks held now, `end` last. Taking it copies the
-    /// ledgers and shares the blocks, so it can be done under the lock that `apply` takes;
-    /// the responses walk every block, so read them off the threads that serve requests.
-    pub fn snapshot(&self) -> impl Iterator<Item = pb::GetKvSnapshotResponse> + Send + use<> {
-        use pb::get_kv_snapshot_response::Item;
+    /// The stream items of a snapshot of the blocks held now, `snapshot_end` last. Taking it
+    /// copies the ledgers and shares the blocks, so it can be done under the lock that `apply`
+    /// takes; the items walk every block, so read them off the threads that serve requests.
+    pub fn snapshot(
+        &self,
+    ) -> impl Iterator<Item = pb::subscribe_kv_events_response::Item> + Send + use<> {
+        use pb::subscribe_kv_events_response::Item;
 
         let ledgers: Vec<_> = self.places.values().cloned().collect();
         let mut left = ledgers.into_iter().flat_map(stores);
@@ -185,12 +187,11 @@ impl Blocks {
                 bytes += store.encoded_len();
                 stored.push(store);
             }
-            let item = if stored.is_empty() {
-                Item::End(end.take()?)
+            Some(if stored.is_empty() {
+                Item::SnapshotEnd(end.take()?)
             } else {
-                Item::Blocks(pb::KvSnapshotBlocks { stored })
-            };
-            Some(pb::GetKvSnapshotResponse { item: Some(item) })
+                Item::SnapshotBlocks(pb::KvSnapshotBlocks { stored })
+            })
         })
     }
 
@@ -540,12 +541,13 @@ mod tests {
     /// The stores of a snapshot of `blocks`, in order. Checks that the stores and the
     /// responses keep to their limits.
     fn snapshot_stores(blocks: &Blocks) -> Vec<pb::BlockStored> {
-        use pb::get_kv_snapshot_response::Item;
+        use pb::subscribe_kv_events_response::Item;
 
-        let stores = blocks.snapshot().filter_map(|response| {
+        let stores = blocks.snapshot().filter_map(|item| {
+            let response = pb::SubscribeKvEventsResponse { item: Some(item) };
             assert!(response.encoded_len() < 2 * RESPONSE_BYTES);
             match response.item {
-                Some(Item::Blocks(blocks)) => Some(blocks.stored),
+                Some(Item::SnapshotBlocks(blocks)) => Some(blocks.stored),
                 _ => None,
             }
         });
@@ -733,8 +735,8 @@ mod tests {
         let stored = snapshot(&blocks);
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].token_ids, vec![100]);
-        let end = match blocks.snapshot().last().and_then(|r| r.item) {
-            Some(pb::get_kv_snapshot_response::Item::End(end)) => end,
+        let end = match blocks.snapshot().last() {
+            Some(pb::subscribe_kv_events_response::Item::SnapshotEnd(end)) => end,
             other => panic!("expected snapshot end, got {other:?}"),
         };
         assert!(!end.complete);
