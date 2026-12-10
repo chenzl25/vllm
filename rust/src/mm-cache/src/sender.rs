@@ -215,6 +215,17 @@ impl<Entry: MmCacheEntry> MmProcessorShmCache<Entry> {
     fn n_readers(&self) -> u32 {
         self.n_readers.load(Ordering::Acquire)
     }
+
+    /// Count every reader's read of the handle in the address item `item`, as
+    /// the engine's workers do for each scheduled request carrying it.
+    #[cfg(feature = "test-util")]
+    pub fn record_reads(&self, item: &MmKwargsItem) {
+        let Some(MmKwargValue::Int(address)) = item.get("address").and_then(|e| e.data.as_ref())
+        else {
+            panic!("not an address item: {item:?}");
+        };
+        self.inner.lock().record_reads(*address as usize);
+    }
 }
 
 /// Build the tiny "address item" sent to the engine in place of the real

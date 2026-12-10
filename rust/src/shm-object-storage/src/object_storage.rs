@@ -301,6 +301,14 @@ impl<Metadata> SingleWriterShmObjectStorage<Metadata> {
         }
     }
 
+    /// Count one read of the chunk at `address` by every reader, as the
+    /// engine's workers do for each scheduled request carrying its handle.
+    #[cfg(feature = "test-util")]
+    pub fn record_reads(&mut self, address: usize) {
+        let count = self.ring_buffer.reader_count(address) + self.n_readers as i32;
+        self.ring_buffer.write_payload(address, 0, &count.to_le_bytes());
+    }
+
     /// Set the reader count of the chunk at `address`, simulating reader
     /// reads from the Python engine workers, for tests.
     #[cfg(test)]
