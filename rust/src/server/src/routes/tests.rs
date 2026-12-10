@@ -60,7 +60,7 @@ use vllm_llm::{
     BoxGenerateOutputStream, EngineCoreLlm, GenerateRequest, Llm, LlmFingerprint, LlmInfo,
 };
 use vllm_metrics::METRICS;
-use vllm_mm_cache::{MmCacheConfig, MmProcessorShmCache};
+use vllm_mm_cache::{MmCacheConfig, MmHandouts, MmProcessorShmCache};
 use vllm_text::tokenizer::DynTokenizer;
 use vllm_text::{Prompt, TextBackend, TextLlm, TextRequestProcessor};
 use vllm_tokenizer::test_utils::TestTokenizer;
@@ -2063,6 +2063,21 @@ async fn test_admin_state_with_backend_and_engine_script<F>(
 where
     F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
 {
+    test_admin_state_with_mm_cache_and_engine_script(ready, backend, None, configure, script).await
+}
+
+/// Like [`test_admin_state_with_backend_and_engine_script`], with the shm
+/// processor cache wired as `build_state` does.
+async fn test_admin_state_with_mm_cache_and_engine_script<F>(
+    ready: EngineCoreReadyResponse,
+    backend: Arc<FakeChatBackend>,
+    mm_cache: Option<Arc<vllm_chat::multimodal::MmProcessorCache>>,
+    configure: impl FnOnce(AppState) -> AppState,
+    script: F,
+) -> (Arc<AppState>, MockEngineTask)
+where
+    F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
+{
     let ipc = IpcNamespace::new().expect("create ipc namespace");
     let handshake_address = ipc.handshake_endpoint();
     let engine_id = b"engine-openai-admin".to_vec();
@@ -2085,7 +2100,9 @@ where
     .await
     .expect("connect client");
 
-    let chat = ChatLlm::from_shared_backend(test_llm(client), backend);
+    let llm = test_llm(client)
+        .with_mm_handouts(mm_cache.clone().map(|cache| cache as Arc<dyn MmHandouts>));
+    let chat = ChatLlm::from_shared_backend(llm, backend).with_mm_processor_cache(mm_cache);
     (
         Arc::new(configure(
             AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat)
@@ -7810,16 +7827,13 @@ where
         .expect("create shm cache"),
     );
     cache.set_n_readers(1);
-    let state_cache = cache.clone();
-    let (state, engine_task) = test_admin_state_with_backend_and_engine_script(
+    let (state, engine_task) = test_admin_state_with_mm_cache_and_engine_script(
         default_ready_response(),
         Arc::new(FakeChatBackend::with_multimodal_model_info(
             qwen_multimodal_model_info(),
         )),
-        move |mut state| {
-            state.chat = state.chat.with_mm_processor_cache(Some(state_cache));
-            state
-        },
+        Some(cache.clone()),
+        |state| state,
         script,
     )
     .await;
@@ -7978,8 +7992,8 @@ where
         .expect("create shm cache"),
     );
     cache.set_n_readers(1);
-    let (state_cache, script_cache) = (cache.clone(), cache.clone());
-    let (state, engine_task) = test_admin_state_with_backend_and_engine_script(
+    let script_cache = cache.clone();
+    let (state, engine_task) = test_admin_state_with_mm_cache_and_engine_script(
         default_ready_response(),
         Arc::new(FakeChatBackend::with_multimodal_model_info(
             qwen_multimodal_model_info_with_options(
@@ -7991,10 +8005,8 @@ where
                 &Default::default(),
             ),
         )),
-        move |mut state| {
-            state.chat = state.chat.with_mm_processor_cache(Some(state_cache));
-            state
-        },
+        Some(cache.clone()),
+        |state| state,
         move |dealer, push| script(dealer, push, script_cache),
     )
     .await;
@@ -13494,13 +13506,13 @@ async fn reset_mm_cache_route_clears_shm_processor_cache() {
     ));
     let cached_replacement = Arc::downgrade(&replacement);
     let stored = cache
+        .pins()
         .put_or_inline(
             "mm-hash-0",
             vllm_chat::multimodal::MmCacheItem {
                 data: item,
                 replacement,
             },
-            std::num::NonZeroUsize::MIN,
         )
         .data;
     assert!(
@@ -13509,14 +13521,11 @@ async fn reset_mm_cache_route_clears_shm_processor_cache() {
     );
     assert!(cache.is_cached("mm-hash-0"));
 
-    let state_cache = cache.clone();
-    let (state, engine_task) = test_admin_state_with_backend_and_engine_script(
+    let (state, engine_task) = test_admin_state_with_mm_cache_and_engine_script(
         default_ready_response(),
         Arc::new(FakeChatBackend::new()),
-        move |mut state| {
-            state.chat = state.chat.with_mm_processor_cache(Some(state_cache));
-            state
-        },
+        Some(cache.clone()),
+        |state| state,
         |dealer, push| {
             boxed_test_future(async move {
                 let utility = recv_engine_message(dealer).await;
