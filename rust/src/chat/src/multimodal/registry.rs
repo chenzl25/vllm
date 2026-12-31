@@ -10,7 +10,6 @@ use llm_multimodal::{
 };
 
 use super::MmModality;
-use super::chunk::ChunkSpec;
 
 /// Checkpoint lookups the model specs make, as `llm-multimodal` makes them
 /// for its own specs.
@@ -52,8 +51,6 @@ pub struct MultimodalOverrides {
     /// Per-prompt item cap for a modality `--limit-mm-per-prompt` gives no
     /// count, as Python's `BaseProcessingInfo.default_mm_limits`.
     pub default_item_limits: HashMap<MmModality, usize>,
-    /// Encoder chunking layout per modality under `--mm-encoder-max-input-size`.
-    pub chunk_specs: HashMap<MmModality, ChunkSpec>,
     /// Video metadata the model reads under another key than the processor
     /// writes, kept on the CPU: processor key → model key.
     pub renamed_video_metadata: HashMap<String, String>,
@@ -66,6 +63,10 @@ pub struct MultimodalOverrides {
     /// Tokenize the text before, between and after the images as separate
     /// prompts, each with its own special tokens.
     pub split_prompt_at_images: bool,
+    /// Name of the `(units, height, width)` patch grid, for each modality whose
+    /// encoder takes any run of an item's units on its own.
+    /// `--mm-encoder-max-input-size` splits these items.
+    pub chunk_grid_keys: HashMap<MmModality, &'static str>,
 }
 
 impl MultimodalOverrides {

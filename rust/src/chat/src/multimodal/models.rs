@@ -13,7 +13,6 @@
 
 use llm_multimodal::PreProcessorConfig;
 
-use super::chunk::ChunkSpec;
 use super::{MmModality, MultimodalOverrides, MultimodalRegistry};
 
 mod hy_v4_vl;
@@ -61,14 +60,10 @@ pub(crate) fn register_builtin(registry: &mut MultimodalRegistry) {
         };
     }
 
+    // GLM's vision tower attends within one temporal patch at a time.
     for model_type in ["glm53_flash", "glm5_next", "glm_loop"] {
-        registry.overrides_mut(model_type).chunk_specs.insert(
-            MmModality::Video,
-            ChunkSpec {
-                grid_key: "video_grid_thw",
-                sliced_keys: &[],
-            },
-        );
+        registry.overrides_mut(model_type).chunk_grid_keys =
+            [(MmModality::Video, "video_grid_thw")].into();
     }
 
     // The seconds each temporal grid of the clip spans, which scale Qwen2.5-VL's

@@ -260,10 +260,6 @@ pub struct RenderArgs {
     /// checkpoint configuration before its processor is constructed.
     #[arg(long, value_parser = parse_json::<HashMap<String, Value>>, value_name = "JSON", default_value = "{}")]
     mm_processor_kwargs: HashMap<String, Value>,
-    /// Maximum pre-merge encoder input length per micro-batch
-    /// (e.g., raw ViT patches `T * H * W` or audio frames).
-    #[arg(long, value_name = "SIZE")]
-    mm_encoder_max_input_size: Option<NonZeroUsize>,
     /// Python's media access, fetching and decoding settings; the render
     /// server fetches media too.
     #[command(flatten)]
@@ -316,7 +312,6 @@ impl RenderArgs {
             dtype: self.dtype.model_dtype(),
             limit_mm_per_prompt: self.limit_mm_per_prompt,
             mm_processor_kwargs: self.mm_processor_kwargs,
-            mm_encoder_max_input_size: self.mm_encoder_max_input_size,
             media_access: self.media.media_access(),
             media_concurrency: self.media.media_concurrency(),
             tls,

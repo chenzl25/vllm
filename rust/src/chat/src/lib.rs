@@ -451,6 +451,8 @@ pub struct PreparedChatRequest {
 pub struct ChatLlm {
     text: TextLlm,
     processor: ChatRequestProcessor,
+    /// Splits media items over the engine's `--mm-encoder-max-input-size`.
+    chunker: Option<Arc<multimodal::ItemChunker>>,
 }
 
 impl ChatLlm {
@@ -461,7 +463,11 @@ impl ChatLlm {
         let processor =
             ChatRequestProcessor::new(backend, info.mm_input_format, Some(info.max_model_len));
 
-        Self { text, processor }
+        Self {
+            text,
+            processor,
+            chunker: None,
+        }
     }
 
     /// Convenience constructor for one shared backend object that implements
@@ -511,6 +517,18 @@ impl ChatLlm {
         self
     }
 
+    /// Set the most encoder input the engine takes in one feature, over which
+    /// media items are split into several, or `None` to keep them whole.
+    pub fn with_mm_encoder_max_input_size(mut self, max_input_size: Option<NonZeroUsize>) -> Self {
+        self.chunker = self
+            .processor
+            .backend
+            .multimodal_model_info()
+            .zip(max_input_size)
+            .map(|(info, size)| Arc::new(info.item_chunker(size)));
+        self
+    }
+
     /// Set how many requests may prepare media at once.
     pub fn with_media_concurrency(mut self, media_concurrency: NonZeroUsize) -> Self {
         self.processor = self.processor.with_media_concurrency(media_concurrency);
@@ -525,7 +543,20 @@ impl ChatLlm {
     /// New pins on the shm multimodal processor cache, when enabled, for the
     /// media of one request submitted to the engine.
     pub fn mm_cache_pins(&self) -> Option<multimodal::MmCachePins> {
-        self.processor.mm_processor_cache.as_ref().map(|cache| cache.pins())
+        let cache = self.processor.mm_processor_cache.as_ref()?;
+        Some(multimodal::MmCachePins::from(cache.pins()).with_chunker(self.chunker.clone()))
+    }
+
+    /// The features to submit for prepared media items.
+    fn chunk_features(
+        &self,
+        items: MmFeatures,
+        mm_cache: Option<&multimodal::MmCachePins>,
+    ) -> Result<MmFeatures> {
+        match &self.chunker {
+            Some(chunker) => chunker.chunk_features(items, mm_cache),
+            None => Ok(items),
+        }
     }
 
     /// Tokenizer vocabulary size.
@@ -593,7 +624,8 @@ impl ChatLlm {
             return Ok(Some(media.preprocessed));
         }
         self.check_encoder_inputs(&mut media.preprocessed)?;
-        self.processor.prepare_media(media, token_ids, mm_cache).await
+        let items = self.processor.prepare_media(media, token_ids, mm_cache).await?;
+        items.map(|items| self.chunk_features(items, mm_cache)).transpose()
     }
 
     /// Mark inline features without an encoder input as metadata-only, and
@@ -642,12 +674,15 @@ impl ChatLlm {
         let render_start = Instant::now();
         let mm_cache = self.mm_cache_pins();
         let PreparedChatRequest {
-            text_request,
+            mut text_request,
             output_processors,
             prompt_text,
         } = (self.processor)
             .prepare(request, n, self.text.request_processor(), mm_cache.as_ref())
             .await?;
+        if let Some(MmInputs::Features(items)) = &mut text_request.mm_inputs {
+            *items = self.chunk_features(std::mem::take(items), mm_cache.as_ref())?;
+        }
         let request_id = text_request.request_id.clone();
         let prepared = self.text.request_processor().prepare(text_request)?;
         METRICS.renderer.observe_request_render_duration(

@@ -4,19 +4,132 @@
 //! Prepare multimodal items using the SHM processor cache.
 
 use std::collections::{HashMap, hash_map::Entry};
+use std::ops::Range;
 use std::sync::Arc;
 
 use itertools::izip;
 use llm_multimodal::{Modality, PromptReplacement};
-#[cfg(test)]
-use vllm_engine_core_client::protocol::multimodal::MmKwargsItem;
+use vllm_engine_core_client::protocol::multimodal::{MmKwargValue, MmKwargsItem};
 
 #[cfg(test)]
 use super::MmProcessorCache;
+use super::chunk::{Chunk, ItemChunker};
 use super::{
-    MmCacheItem, MmCachePins, MultimodalModelInfo, PreparedItem, PreparedMedia, ResolvedPlaceholder,
+    MmCacheItem, MultimodalModelInfo, PreparedItem, PreparedMedia, ResolvedPlaceholder, mm_modality,
 };
 use crate::error::Result;
+
+/// The items one request gets from or puts into the [`super::MmProcessorCache`],
+/// kept cached until the pins drop.
+///
+/// Items go in and come out whole. One that the engine encodes in chunks is
+/// stored in chunks, and comes out with the address of its first.
+pub struct MmCachePins {
+    pins: vllm_mm_cache::MmCachePins<MmCacheItem>,
+    chunker: Option<Arc<ItemChunker>>,
+}
+
+impl From<vllm_mm_cache::MmCachePins<MmCacheItem>> for MmCachePins {
+    fn from(pins: vllm_mm_cache::MmCachePins<MmCacheItem>) -> Self {
+        Self {
+            pins,
+            chunker: None,
+        }
+    }
+}
+
+impl MmCachePins {
+    pub(crate) fn with_chunker(mut self, chunker: Option<Arc<ItemChunker>>) -> Self {
+        self.chunker = chunker;
+        self
+    }
+
+    /// See [`vllm_mm_cache::MmProcessorShmCache::is_cached`].
+    pub fn is_cached(&self, hash: &str) -> bool {
+        self.pins.is_cached(hash)
+    }
+
+    /// See [`vllm_mm_cache::MmCachePins::record_lookups`].
+    pub fn record_lookups(&self, queries: usize, hits: usize) {
+        self.pins.record_lookups(queries, hits);
+    }
+
+    /// Pin the item, if all of it is cached.
+    pub fn get_cached(&self, hash: &str) -> Option<MmCacheItem> {
+        let first = self.pins.get_cached(hash)?;
+        (first.chunks.is_empty() || self.cached_chunks(hash, &first.data).is_some())
+            .then_some(first)
+    }
+
+    /// Store and pin the item, or return it for inline sending if not all of it
+    /// can be cached.
+    pub fn put_or_inline(&self, hash: &str, item: MmCacheItem) -> MmCacheItem {
+        let modality = mm_modality(item.replacement.modality);
+        let Some(chunks) =
+            self.chunker.as_ref().and_then(|chunker| chunker.chunk(modality, &item.data))
+        else {
+            return self.pins.put_or_inline(hash, item);
+        };
+        let units: Arc<[_]> = chunks.iter().map(|chunk| chunk.units.clone()).collect();
+        let put = |key: &str, data| {
+            let entry = MmCacheItem {
+                data,
+                replacement: Arc::clone(&item.replacement),
+                chunks: Arc::clone(&units),
+            };
+            let stored = self.pins.put_or_inline(key, entry);
+            address_id(&stored.data).map(|id| (stored, id))
+        };
+        let mut chunks = chunks.into_iter();
+        let first = chunks.next().and_then(|chunk| put(hash, chunk.data));
+        match first {
+            Some((first, id))
+                if chunks
+                    .all(|chunk| put(&chunk_key(hash, id, &chunk.units), chunk.data).is_some()) =>
+            {
+                first
+            }
+            _ => item,
+        }
+    }
+
+    /// The chunks of a cached item, whose first is at the address in `first`,
+    /// or `None` if it is stored whole.
+    pub(super) fn cached_chunks(&self, hash: &str, first: &MmKwargsItem) -> Option<Vec<Chunk>> {
+        let id = address_id(first)?;
+        let item = self.pins.get_cached(hash).filter(|item| item.data == *first)?;
+        let chunk = |(index, units): (usize, &Range<usize>)| {
+            let key = match index {
+                0 => hash.to_owned(),
+                _ => chunk_key(hash, id, units),
+            };
+            Some(Chunk {
+                units: units.clone(),
+                data: self.pins.get_cached(&key)?.data,
+                cache_key: Some(key),
+            })
+        };
+        (!item.chunks.is_empty())
+            .then(|| item.chunks.iter().enumerate().map(chunk).collect())
+            .flatten()
+    }
+}
+
+/// The key of a chunk after the first, which has the key of the item. It
+/// names the stored first chunk, so that chunks left from an earlier put under
+/// the same item key are never taken for this one's.
+fn chunk_key(hash: &str, first_id: i64, units: &Range<usize>) -> String {
+    format!("{hash}#{first_id}@{}:{}", units.start, units.end)
+}
+
+/// The cache's ID of the object that an address item refers to.
+fn address_id(item: &MmKwargsItem) -> Option<i64> {
+    item.get("address")?;
+    match item.get("monotonic_id")?.data {
+        Some(MmKwargValue::Int(id)) => Some(id),
+        _ => None,
+    }
+}
 
 impl MultimodalModelInfo {
     /// Nemotron-H Omni's image resolution depends on the request token budget,
@@ -49,46 +162,27 @@ impl MultimodalModelInfo {
             Vec<(Source, String)>,
         ) -> Result<(Vec<PromptReplacement>, Vec<PreparedItem>)>,
     ) -> Result<PreparedMedia> {
-        self.prepare_media_chunks(modality, placeholder, sources, mm_cache, async |misses| {
-            let (replacements, items) = compute(misses).await?;
-            Ok(replacements.into_iter().zip(items).map(|pair| vec![pair]).collect())
-        })
-        .await
-    }
-
-    /// Prepare one modality where each source may compute into 1..=K `(replacement, item)` chunks.
-    pub(super) async fn prepare_media_chunks<Source>(
-        &self,
-        modality: Modality,
-        placeholder: &ResolvedPlaceholder,
-        sources: Vec<(Source, String)>,
-        mm_cache: Option<&MmCachePins>,
-        compute: impl AsyncFnOnce(
-            Vec<(Source, String)>,
-        ) -> Result<Vec<Vec<(PromptReplacement, PreparedItem)>>>,
-    ) -> Result<PreparedMedia> {
         let Some(cache) = self.mm_cache_for(modality, mm_cache) else {
-            let slots = compute(sources)
-                .await?
-                .into_iter()
-                .map(|chunks| {
-                    chunks
-                        .into_iter()
-                        .map(|(replacement, item)| (Arc::new(replacement), item))
-                        .collect()
-                })
-                .collect();
-            return Ok(into_prepared_media(modality, placeholder.clone(), slots));
+            let (replacements, items) = compute(sources).await?;
+            return Ok(PreparedMedia::from_preprocessed(
+                modality,
+                placeholder.clone(),
+                replacements,
+                items,
+            ));
         };
         let count = sources.len();
-        let mut slots: Vec<Option<Vec<(Arc<PromptReplacement>, PreparedItem)>>> = vec![None; count];
+        let mut slots = vec![None; count];
         let mut pending = Vec::new();
         let mut positions: Vec<(usize, Vec<usize>)> = Vec::new();
         let mut content_misses = HashMap::<String, usize>::new();
         let mut hits = 0;
         for (index, (media, key)) in sources.into_iter().enumerate() {
-            if let Some(chunks) = get_cached_chunks(cache, &key) {
-                slots[index] = Some(chunks);
+            if let Some(MmCacheItem {
+                data, replacement, ..
+            }) = cache.get_cached(&key)
+            {
+                slots[index] = Some((replacement, PreparedItem { data, mm_hash: key }));
                 hits += 1;
                 continue;
             }
@@ -110,96 +204,38 @@ impl MultimodalModelInfo {
         }
 
         if !pending.is_empty() {
-            let computed = compute(pending).await?;
-            for ((first, duplicates), raw_chunks) in izip!(positions, computed) {
-                let num_chunks = raw_chunks.len();
-                let mut chunks = Vec::with_capacity(num_chunks);
-                for (chunk_index, (replacement, mut item)) in raw_chunks.into_iter().enumerate() {
-                    let stored = cache.put_or_inline(
-                        &item.mm_hash,
-                        MmCacheItem {
-                            data: item.data,
-                            replacement: Arc::new(replacement),
-                            num_chunks: if chunk_index == 0 { num_chunks } else { 1 },
-                        },
-                    );
-                    item.data = stored.data;
-                    chunks.push((stored.replacement, item));
-                }
+            let (replacements, items) = compute(pending).await?;
+            for ((first, duplicates), replacement, mut item) in
+                izip!(positions, replacements, items)
+            {
+                let MmCacheItem {
+                    data, replacement, ..
+                } = cache.put_or_inline(
+                    &item.mm_hash,
+                    MmCacheItem::new(item.data, Arc::new(replacement)),
+                );
+                item.data = data;
                 // As in Python, a repeated item hits the first one's entry,
                 // unless that one could not be cached.
-                if !duplicates.is_empty()
-                    && chunks.iter().all(|(_, item)| cache.is_cached(&item.mm_hash))
-                {
+                if !duplicates.is_empty() && cache.is_cached(&item.mm_hash) {
                     hits += duplicates.len();
                 }
                 for index in duplicates {
-                    slots[index] = Some(chunks.clone());
+                    slots[index] = Some((Arc::clone(&replacement), item.clone()));
                 }
-                slots[first] = Some(chunks);
+                slots[first] = Some((replacement, item));
             }
         }
         // Like Python, count only media that was prepared successfully.
         cache.record_lookups(count, hits);
-        let slots =
-            slots.into_iter().map(|slot| slot.expect("one result per media item")).collect();
-        Ok(into_prepared_media(modality, placeholder.clone(), slots))
-    }
-}
-
-fn get_cached_chunks(
-    cache: &MmCachePins,
-    key: &str,
-) -> Option<Vec<(Arc<PromptReplacement>, PreparedItem)>> {
-    let first = cache.get_cached(key)?;
-    let num_chunks = first.num_chunks.max(1);
-    let mut chunks = Vec::with_capacity(num_chunks);
-    chunks.push((
-        first.replacement,
-        PreparedItem {
-            data: first.data,
-            mm_hash: key.to_owned(),
-        },
-    ));
-    for index in 1..num_chunks {
-        let chunk_hash = format!("{key}@chunk={index}");
-        let chunk = cache.get_cached(&chunk_hash)?;
-        chunks.push((
-            chunk.replacement,
-            PreparedItem {
-                data: chunk.data,
-                mm_hash: chunk_hash,
-            },
-        ));
-    }
-    Some(chunks)
-}
-
-fn into_prepared_media(
-    modality: Modality,
-    placeholder: ResolvedPlaceholder,
-    slots: Vec<Vec<(Arc<PromptReplacement>, PreparedItem)>>,
-) -> PreparedMedia {
-    let chunks_per_source: Vec<usize> = slots.iter().map(Vec::len).collect();
-    let total: usize = chunks_per_source.iter().sum();
-    let mut replacements = Vec::with_capacity(total);
-    let mut items = Vec::with_capacity(total);
-    for slot in slots {
-        for (replacement, item) in slot {
-            replacements.push(replacement);
-            items.push(item);
-        }
-    }
-    PreparedMedia {
-        modality,
-        placeholder,
-        replacements,
-        items,
-        chunks_per_source: if chunks_per_source.iter().any(|&count| count > 1) {
-            chunks_per_source
-        } else {
-            Vec::new()
-        },
+        let (replacements, items) =
+            slots.into_iter().map(|slot| slot.expect("one result per media item")).unzip();
+        Ok(PreparedMedia {
+            modality,
+            placeholder: placeholder.clone(),
+            replacements,
+            items,
+        })
     }
 }
 
@@ -249,11 +285,7 @@ pub(super) mod tests {
     }
 
     fn entry(data: MmKwargsItem, replacement: Arc<PromptReplacement>) -> MmCacheItem {
-        MmCacheItem {
-            data,
-            replacement,
-            num_chunks: 1,
-        }
+        MmCacheItem::new(data, replacement)
     }
 
     fn test_replacement() -> PromptReplacement {
@@ -333,7 +365,7 @@ pub(super) mod tests {
         let cache = test_shm_cache();
         let metrics = vllm_metrics::Metrics::new();
         cache.set_metrics(metrics.mm_cache.resolve("model", 0));
-        let pins = cache.pins();
+        let pins = MmCachePins::from(cache.pins());
         let hot = pins
             .put_or_inline(
                 "content:hot",
@@ -402,7 +434,7 @@ pub(super) mod tests {
                 Modality::Image,
                 &info.image.as_ref().unwrap().placeholder,
                 vec![((), "content:a".to_string())],
-                Some(&cache.pins()),
+                Some(&cache.pins().into()),
                 async |_| Err(crate::Error::Multimodal("undecodable image".to_string())),
             )
             .await;
@@ -443,7 +475,7 @@ pub(super) mod tests {
                 .unwrap();
             (tokens, features)
         };
-        assert_eq!(prepare(Some(&shm.pins())).await, prepare(None).await);
+        assert_eq!(prepare(Some(&shm.pins().into())).await, prepare(None).await);
         // The second image reuses the first one's result, not a cached item.
         assert_eq!(mm_cache_counts(&metrics), (2, 0));
     }
@@ -469,7 +501,7 @@ pub(super) mod tests {
                     &mut tokens,
                     ModelDtype::Float32,
                     None,
-                    Some(&shm.pins()),
+                    Some(&shm.pins().into()),
                 )
                 .await
                 .unwrap()
@@ -548,7 +580,7 @@ pub(super) mod tests {
         cache: Option<&Arc<MmProcessorCache>>,
     ) -> Result<MmFeatures> {
         let mut tokens = tokens.to_vec();
-        let pins = cache.map(|cache| cache.pins());
+        let pins = cache.map(|cache| MmCachePins::from(cache.pins()));
         info.prepare_multimodal(parts, &mut tokens, ModelDtype::Float32, None, pins.as_ref())
             .await
     }

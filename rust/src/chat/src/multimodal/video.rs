@@ -18,7 +18,6 @@ use vllm_engine_core_client::protocol::multimodal::{
     MmSlice, SliceSpec,
 };
 
-use super::chunk::chunk_preprocessed_item;
 use super::timing::MM_STAGE_TARGET;
 use super::{
     MmCachePins, MultimodalModelInfo, PreparedItem, PreparedMedia, RawMediaInput,
@@ -76,12 +75,12 @@ impl MultimodalModelInfo {
                 let mut computed = Vec::with_capacity(clips.len());
                 for (clip, mm_hash) in clips.into_iter().zip(hashes) {
                     computed.push(
-                        self.preprocess_video_chunks(support, clip, mm_hash, model_dtype).await?,
+                        self.preprocess_video_item(support, clip, mm_hash, model_dtype).await?,
                     );
                 }
-                Ok(computed)
+                Ok(computed.into_iter().unzip())
             };
-        self.prepare_media_chunks(
+        self.prepare_media(
             Modality::Video,
             &support.placeholder,
             sources,
@@ -91,35 +90,7 @@ impl MultimodalModelInfo {
         .await
     }
 
-    /// Preprocess one video clip, emitting multiple `(replacement, item)` chunks
-    /// when a `ChunkSpec` and encoder input size budget are configured.
-    async fn preprocess_video_chunks(
-        &self,
-        support: &VisionModalitySupport,
-        clip: Arc<VideoClip>,
-        mm_hash: String,
-        model_dtype: ModelDtype,
-    ) -> Result<Vec<(PromptReplacement, PreparedItem)>> {
-        let (replacement, preprocessed) = self.preprocess_video_raw(support, clip).await?;
-        let parts = match support.spec.chunk_spec.zip(self.mm_encoder_max_input_size) {
-            Some((spec, max_input_size)) => chunk_preprocessed_item(
-                spec,
-                max_input_size,
-                support.placeholder.embed_token_id,
-                replacement,
-                preprocessed,
-                mm_hash,
-            )?,
-            None => vec![(replacement, preprocessed, mm_hash)],
-        };
-        parts
-            .into_iter()
-            .map(|(repl, pre, hash)| Ok((repl, build_video_item(support, pre, hash, model_dtype)?)))
-            .collect()
-    }
-
     /// Preprocess one video clip and build its replacement and engine kwargs.
-    #[cfg(test)]
     pub(super) async fn preprocess_video_item(
         &self,
         support: &VisionModalitySupport,
@@ -127,16 +98,6 @@ impl MultimodalModelInfo {
         mm_hash: String,
         model_dtype: ModelDtype,
     ) -> Result<(PromptReplacement, PreparedItem)> {
-        let (replacement, preprocessed) = self.preprocess_video_raw(support, clip).await?;
-        let item = build_video_item(support, preprocessed, mm_hash, model_dtype)?;
-        Ok((replacement, item))
-    }
-
-    async fn preprocess_video_raw(
-        &self,
-        support: &VisionModalitySupport,
-        clip: Arc<VideoClip>,
-    ) -> Result<(PromptReplacement, PreprocessedEncoderInputs)> {
         let preprocessed = self.preprocess_video_clip(support, Arc::clone(&clip)).await?;
         // Hand the replacement hook the clip's decoder-side sampling so
         // temporal groups are stamped with the actually-sampled frames'
@@ -163,7 +124,8 @@ impl MultimodalModelInfo {
                 clip_replacements.len()
             );
         }
-        Ok((clip_replacements.pop().unwrap(), preprocessed))
+        let item = build_video_item(support, preprocessed, mm_hash, model_dtype)?;
+        Ok((clip_replacements.pop().unwrap(), item))
     }
 
     /// Preprocess one decoded video clip with the model's resolved vision
@@ -239,7 +201,7 @@ impl MultimodalModelInfo {
 /// flat fields by concatenating along the declared dim, matching vLLM's
 /// `flat_from_sizes` treatment of video patches), and batched metadata
 /// tensors drop their singleton batch axis.
-pub(super) fn build_video_item(
+fn build_video_item(
     support: &VisionModalitySupport,
     preprocessed: PreprocessedEncoderInputs,
     mm_hash: String,

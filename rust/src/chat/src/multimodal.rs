@@ -12,6 +12,8 @@
 //! opaque tensor payloads before the request is handed to text generation.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::num::NonZeroUsize;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -61,7 +63,8 @@ mod timing;
 mod tracker;
 mod video;
 
-pub use self::chunk::ChunkSpec;
+pub use self::cache::MmCachePins;
+pub(crate) use self::chunk::ItemChunker;
 use self::expand::{expand_prompt_token_ids, replacement_range};
 pub use self::input::{MultimodalInput, RawMedia, RawMediaAtPlaceholder};
 pub(crate) use self::models::register_builtin;
@@ -74,9 +77,6 @@ pub use self::tracker::{MAX_SAMPLE_FPS, MIN_SAMPLE_FPS};
 /// SHM sender with the prompt replacement owned by each cached media entry.
 pub type MmProcessorCache = MmProcessorShmCache<MmCacheItem>;
 
-/// One request's pins on the [`MmProcessorCache`] items its media uses.
-pub type MmCachePins = vllm_mm_cache::MmCachePins<MmCacheItem>;
-
 /// One prepared media item as the SHM processor cache takes and returns it.
 ///
 /// The item goes to SHM, and the engine receives an address item in its
@@ -88,15 +88,26 @@ pub type MmCachePins = vllm_mm_cache::MmCachePins<MmCacheItem>;
 pub struct MmCacheItem {
     pub data: MmKwargsItem,
     pub replacement: Arc<PromptReplacement>,
-    pub num_chunks: usize,
+    /// The units of each chunk the item is stored in; empty if stored whole.
+    chunks: Arc<[Range<usize>]>,
+}
+
+impl MmCacheItem {
+    pub fn new(data: MmKwargsItem, replacement: Arc<PromptReplacement>) -> Self {
+        Self {
+            data,
+            replacement,
+            chunks: Arc::default(),
+        }
+    }
 }
 
 /// What the writer keeps beside an item's SHM payload.
 #[derive(Clone, Debug)]
 pub struct MmCacheLocal {
     replacement: Arc<PromptReplacement>,
+    chunks: Arc<[Range<usize>]>,
     cpu_fields: MmKwargsItem,
-    num_chunks: usize,
 }
 
 impl MmCacheEntry for MmCacheItem {
@@ -104,13 +115,12 @@ impl MmCacheEntry for MmCacheItem {
 }
 
 impl From<MmCacheItem> for (MmKwargsItem, MmCacheLocal) {
-    fn from(
-        MmCacheItem {
+    fn from(item: MmCacheItem) -> Self {
+        let MmCacheItem {
             data,
             replacement,
-            num_chunks,
-        }: MmCacheItem,
-    ) -> Self {
+            chunks,
+        } = item;
         let cpu_fields = data
             .iter()
             .filter(|(_, elem)| elem.field.keep_on_cpu())
@@ -120,8 +130,8 @@ impl From<MmCacheItem> for (MmKwargsItem, MmCacheLocal) {
             data,
             MmCacheLocal {
                 replacement,
+                chunks,
                 cpu_fields,
-                num_chunks,
             },
         )
     }
@@ -136,7 +146,7 @@ impl From<(MmKwargsItem, MmCacheLocal)> for MmCacheItem {
         Self {
             data,
             replacement: local.replacement,
-            num_chunks: local.num_chunks,
+            chunks: local.chunks,
         }
     }
 }
@@ -172,7 +182,8 @@ pub struct MultimodalModelInfo {
     /// Maximum number of input items allowed per prompt for each modality:
     /// the `--limit-mm-per-prompt` count, else the model's default, else 999.
     item_limits: HashMap<MmModality, usize>,
-    mm_encoder_max_input_size: Option<usize>,
+    /// See [`MultimodalOverrides::chunk_grid_keys`].
+    chunk_grid_keys: HashMap<MmModality, &'static str>,
 }
 
 /// Per-modality item-count limits configured by `--limit-mm-per-prompt`.
@@ -285,7 +296,6 @@ struct ResolvedMultimodalSpec {
     /// differs from the per-modality default (e.g. `"patches"` for
     /// DeepSeek-V4.1 images).
     encoder_input_key: Option<String>,
-    chunk_spec: Option<ChunkSpec>,
     /// Metadata sent under another key than the processor's, on the CPU.
     renamed_metadata: HashMap<String, String>,
     /// Whether each item is preprocessed on its own rather than in one batch.
@@ -302,7 +312,6 @@ impl ResolvedMultimodalSpec {
             field_layouts: raw.encoder_field_layouts_for(modality),
             keep_on_cpu_keys: raw.keep_on_cpu_keys_for(modality).into_iter().collect(),
             encoder_input_key: raw.encoder_input_key_for(modality),
-            chunk_spec: None,
             renamed_metadata: HashMap::new(),
             separate_items: false,
             expands_by_size: false,
@@ -558,15 +567,12 @@ fn limited_to_zero(limit_mm_per_prompt: &MmLimitPerPrompt, modality: MmModality)
 struct PreparedMedia {
     modality: Modality,
     placeholder: ResolvedPlaceholder,
-    /// Per engine item (or per chunk when split) in request order, the tokens
-    /// that stand for it in the final prompt: marker expansion writes them in
-    /// place of the item's marker, and the placeholder check compares a
-    /// caller's span to them.
+    /// Per media item in request order, the tokens that stand for it in the
+    /// final prompt: marker expansion writes them in place of the item's
+    /// marker, and the placeholder check compares a caller's span to them.
     replacements: Vec<Arc<PromptReplacement>>,
-    /// One entry per engine item (or per chunk when split), aligned with `replacements`.
+    /// One entry per media item, aligned with `replacements`.
     items: Vec<PreparedItem>,
-    /// Chunk counts per original media item (empty when no item was split).
-    chunks_per_source: Vec<usize>,
 }
 
 impl PreparedMedia {
@@ -581,7 +587,6 @@ impl PreparedMedia {
             placeholder,
             replacements: replacements.into_iter().map(Arc::new).collect(),
             items,
-            chunks_per_source: Vec::new(),
         }
     }
 
@@ -596,11 +601,7 @@ impl PreparedMedia {
                 self.items.len()
             );
         }
-        let modality = match self.modality {
-            Modality::Image | Modality::ImageEmbeds => MmModality::Image,
-            Modality::Video => MmModality::Video,
-            Modality::Audio => MmModality::Audio,
-        };
+        let modality = mm_modality(self.modality);
         Ok(izip!(self.items, ranges)
             .map(|(item, range)| MmFeatureSpec {
                 data: Some(item.data),
@@ -611,6 +612,14 @@ impl PreparedMedia {
                 is_metadata_only: false,
             })
             .collect())
+    }
+}
+
+fn mm_modality(modality: Modality) -> MmModality {
+    match modality {
+        Modality::Image | Modality::ImageEmbeds => MmModality::Image,
+        Modality::Video => MmModality::Video,
+        Modality::Audio => MmModality::Audio,
     }
 }
 
@@ -833,6 +842,7 @@ impl MultimodalModelInfo {
 
         Ok(Some(Self {
             splits_prompt_at_images: overrides.split_prompt_at_images,
+            chunk_grid_keys: overrides.chunk_grid_keys,
             context,
             placeholder_token_ids,
             image,
@@ -841,15 +851,16 @@ impl MultimodalModelInfo {
             unserved_modalities,
             media_connector,
             item_limits,
-            mm_encoder_max_input_size: None,
         }))
     }
 
-    /// Maximum pre-merge encoder input length per micro-batch
-    /// (e.g., raw ViT patches `T * H * W` or audio frames).
-    pub fn with_mm_encoder_max_input_size(mut self, max_input_size: Option<usize>) -> Self {
-        self.mm_encoder_max_input_size = max_input_size;
-        self
+    /// Splits this model's items for an engine that encodes at most
+    /// `max_input_size` patches at a time.
+    pub(crate) fn item_chunker(&self, max_input_size: NonZeroUsize) -> ItemChunker {
+        ItemChunker {
+            grid_keys: self.chunk_grid_keys.clone(),
+            max_input_size: max_input_size.get(),
+        }
     }
 
     /// The error for a request carrying `modality`, which no lane serves.
@@ -934,7 +945,6 @@ impl MultimodalModelInfo {
                     )?
                     .map(|processor| VisionModalitySupport {
                         spec: ResolvedMultimodalSpec {
-                            chunk_spec: overrides.chunk_specs.get(&MmModality::Video).copied(),
                             renamed_metadata: overrides.renamed_video_metadata.clone(),
                             ..ResolvedMultimodalSpec::new(raw_spec, Modality::Video)
                         },
@@ -1603,8 +1613,7 @@ impl MultimodalModelInfo {
 
         let mut ranges = expand_prompt_token_ids(prompt_token_ids, &prepared)?;
 
-        let expected_features: usize = prepared.iter().map(|media| media.items.len()).sum();
-        let mut features = Vec::with_capacity(expected_features.max(media_parts_len));
+        let mut features = Vec::with_capacity(media_parts_len);
         for media in prepared {
             let media_ranges = ranges.remove(&media.modality).unwrap_or_default();
             features.extend(media.into_features(media_ranges)?);
@@ -1613,11 +1622,11 @@ impl MultimodalModelInfo {
         // ordered by their placeholder position in the prompt.
         features.sort_by_key(|feature| feature.mm_position.offset);
 
-        if features.len() != expected_features {
+        if features.len() != media_parts_len {
             bail_multimodal!(
-                "number of built multimodal features {} does not match expected feature count {}",
+                "number of built multimodal features {} does not match number of media parts {}",
                 features.len(),
-                expected_features
+                media_parts_len
             );
         }
         Ok(features)
@@ -2590,7 +2599,7 @@ mod tests {
                     &mut tokens,
                     ModelDtype::Float32,
                     max_model_len,
-                    Some(&cache.pins()),
+                    Some(&cache.pins().into()),
                 )
                 .await
                 .unwrap();

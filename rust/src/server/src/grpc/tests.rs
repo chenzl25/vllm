@@ -46,7 +46,7 @@ use vllm_engine_core_client::protocol::kv_events::{
     BlockRemoved, BlockStored, ExternalBlockHash, ExtraKeyValue, KvCacheEvent, KvEventBatch,
 };
 use vllm_engine_core_client::protocol::multimodal::{
-    MmBatchedField, MmFeatureSpec, MmField, MmFieldElem, MmKwargValue,
+    MmBatchedField, MmFeatureSpec, MmField, MmFieldElem, MmFlatField, MmKwargValue,
 };
 use vllm_engine_core_client::protocol::output::{
     EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs, StopReason,
@@ -394,30 +394,42 @@ fn multimodal_backend_with_limits(
 fn qwen_multimodal_model_info(
     limit_mm_per_prompt: MmLimitPerPrompt,
 ) -> vllm_chat::multimodal::MultimodalModelInfo {
+    test_multimodal_model_info(
+        "qwen2_vl",
+        TestTokenizer::new().with_regular_token("<|image_pad|>", QWEN_IMAGE_TOKEN_ID),
+        limit_mm_per_prompt,
+    )
+}
+
+fn test_multimodal_model_info(
+    model_type: &str,
+    tokenizer: TestTokenizer,
+    limit_mm_per_prompt: MmLimitPerPrompt,
+) -> vllm_chat::multimodal::MultimodalModelInfo {
     let config_path = std::env::temp_dir().join(format!(
-        "vllm-grpc-qwen-config-{}.json",
+        "vllm-grpc-{model_type}-config-{}.json",
         uuid::Uuid::new_v4()
     ));
     fs::write(
         &config_path,
-        r#"{"model_type":"qwen2_vl","image_token_id":151655}"#,
+        format!(r#"{{"model_type":"{model_type}","image_token_id":{QWEN_IMAGE_TOKEN_ID}}}"#),
     )
-    .expect("write qwen test config");
+    .expect("write test config");
     let model_info = vllm_chat::multimodal::MultimodalModelInfo::from_paths(
-        "qwen2-vl-test".to_string(),
-        Some("qwen2_vl".to_string()),
+        format!("{model_type}-test"),
+        Some(model_type.to_string()),
         vllm_chat::multimodal::MultimodalConfigFiles {
             config: Some(&config_path),
             ..Default::default()
         },
-        Arc::new(TestTokenizer::new().with_regular_token("<|image_pad|>", QWEN_IMAGE_TOKEN_ID)),
+        Arc::new(tokenizer),
         limit_mm_per_prompt,
         &std::collections::HashMap::new(),
         &Default::default(),
         &crate::builtin_registry().multimodal,
     )
     .expect("load multimodal info")
-    .expect("qwen multimodal info is registered");
+    .expect("the model type is registered");
     let _ = fs::remove_file(config_path);
     model_info
 }
@@ -1510,6 +1522,132 @@ async fn prompt_media_keeps_cpu_kwargs_with_the_shm_processor_cache() {
         assert_eq!(kwargs.keys().collect::<Vec<_>>(), ["image_grid_thw"]);
         assert!(cache.is_cached(&feature.identifier));
     }
+    engine_task.await.expect("mock engine task");
+    server_task.abort();
+}
+
+/// A video stays one item on the wire, whose limit it counts against once, and
+/// reaches the engine as one feature per chunk under
+/// `--mm-encoder-max-input-size`. `prompt_media` returns the chunks, for a
+/// consumer to look up their embeddings.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn a_long_video_is_one_item_on_the_wire_and_chunks_in_the_engine() {
+    let tokenizer = [
+        "<|image|>",
+        "<|video|>",
+        "<|begin_of_image|>",
+        "<|end_of_image|>",
+    ]
+    .into_iter()
+    .zip(QWEN_IMAGE_TOKEN_ID..)
+    .fold(TestTokenizer::new(), |tokenizer, (token, id)| {
+        tokenizer.with_regular_token(token, id)
+    });
+    let backend = Arc::new(FakeMultimodalBackend {
+        model_info: test_multimodal_model_info(
+            "glm_loop",
+            tokenizer,
+            [(MmModality::Video, MmLimitSpec::Count(1))].into(),
+        ),
+    });
+    let (state, engine_health, engine_task) = setup_app_state_with_chat(
+        b"engine-grpc-long-video",
+        default_ready_response(),
+        backend,
+        None,
+        |mut state| {
+            state.chat = state.chat.with_mm_encoder_max_input_size(std::num::NonZeroUsize::new(8));
+            state
+        },
+        |dealer, push| {
+            boxed_test_future(async move {
+                let request = decode_add_request(&recv_engine_message(dealer).await);
+                let chunks = request.mm_features.as_ref().expect("multimodal features");
+                let chunks = chunks.iter().map(|chunk| {
+                    let position = &chunk.mm_position;
+                    let data = chunk.data.as_ref().expect("feature data");
+                    let shape = |key: &str| match &data[key].data {
+                        Some(MmKwargValue::Tensor(tensor)) => tensor.shape.clone(),
+                        _ => panic!("{key} should be a tensor"),
+                    };
+                    format!(
+                        "{} {}+{} {:?}",
+                        chunk.identifier,
+                        position.offset,
+                        position.length,
+                        shape("pixel_values_videos")
+                    )
+                });
+                expect_test::expect![[r#"
+                    [
+                        "video-a@0:2 1+4 [8, 2]",
+                        "video-a@2:3 5+2 [4, 2]",
+                    ]
+                "#]]
+                .assert_debug_eq(&chunks.collect::<Vec<_>>());
+                send_outputs(
+                    push,
+                    engine_outputs_for_request(&request.request_id, default_stream_output_specs()),
+                )
+                .await;
+            })
+        },
+    )
+    .await;
+    let (channel, server_task) = start_grpc_test_server(
+        InferenceServer::new(InferenceServiceImpl::new(state.clone())),
+        ControlServer::new(ControlServiceImpl::new(state)),
+        engine_health,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+
+    let kwargs = BTreeMap::from([
+        (
+            "pixel_values_videos".to_string(),
+            MmFieldElem {
+                data: Some(MmKwargValue::Tensor(WireTensor::from_raw(
+                    TensorDtype::U8,
+                    vec![12, 2],
+                    (0..24).collect(),
+                ))),
+                field: MmField::Flat(MmFlatField {
+                    slices: Vec::new(),
+                    dim: 0,
+                    keep_on_cpu: false,
+                }),
+            },
+        ),
+        (
+            "video_grid_thw".to_string(),
+            MmFieldElem {
+                data: Some(MmKwargValue::Tensor(
+                    WireTensor::from_i64(vec![3], vec![3, 2, 2]).unwrap(),
+                )),
+                field: MmField::Batched(MmBatchedField { keep_on_cpu: true }),
+            },
+        ),
+    ]);
+    let video = features_media(
+        pb::Modality::Video,
+        pb::PreprocessedMediaFeatures {
+            kwargs: Some(rmp_serde::to_vec_named(&kwargs).expect("encode kwargs")),
+            identifier: "video-a".to_string(),
+            offset: 1,
+            length: 6,
+            mm_hash: Some("video-a".to_string()),
+            is_embed: [false, true].repeat(3),
+        },
+    );
+    let request = media_generate_request(vec![11, 5, 99, 5, 99, 5, 99, 12], vec![video]);
+    let mut client = InferenceClient::new(channel);
+    let prompt_info = generate_prompt_info(&mut client, request, false).await.expect("generate");
+    let returned = prompt_info.media.iter().map(|media| match &media.source {
+        Some(pb::media_item::Source::Features(feature)) => feature.identifier.as_str(),
+        _ => panic!("prompt media must be preprocessed features"),
+    });
+    assert_eq!(returned.collect::<Vec<_>>(), ["video-a@0:2", "video-a@2:3"]);
     engine_task.await.expect("mock engine task");
     server_task.abort();
 }
